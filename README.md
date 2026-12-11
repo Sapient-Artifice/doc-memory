@@ -306,6 +306,9 @@ uvicorn embed-server:app --port 8000
 | `SUPABASE_SERVICE_ROLE_KEY` | — | Supabase service role key (postgres mode) |
 | `DOC_MEMORY_PROJECT_ID` | — | Scope searches to a project (postgres mode, optional) |
 | `DOC_MEMORY_LOCALITY` | `remote` | Egress declaration: `device`, `lan`, or `remote` (see below) |
+| `DOC_MEMORY_CLASS` | — | The one visibility class this instance serves (see below) |
+| `DOC_MEMORY_PRINCIPAL_ID` | — | Owner principal recorded on every indexed document |
+| `DOC_MEMORY_DEVICE` | — | Origin device recorded on every indexed document |
 
 ### Locality: declaring how far content may travel
 
@@ -330,6 +333,31 @@ This is a launcher assertion, not endpoint attestation: the instance cannot
 prove the process consuming its responses is local. Hosts that gate servers
 by locality (e.g. MageLab's per-server gate) should register the instance
 with the same value.
+
+### Class: one per instance, carried on every row
+
+`DOC_MEMORY_CLASS` names the single visibility class this instance serves
+(same id grammar as mage-memory's `visibility_classes`: lowercase letter,
+then lowercase/digits/underscores, max 64). Unset means no class: nothing
+written, nothing filtered — exactly the previous behaviour.
+
+Declared, it is written into `documents.metadata` on every indexed document
+(with `DOC_MEMORY_PRINCIPAL_ID` and `DOC_MEMORY_DEVICE` when set — owner and
+origin cannot be backfilled later), and **every read applies the positive
+rule**: a row is returned only if its class IS the instance's. Out-of-class
+and unclassified rows are not found — indistinguishable from absent — in
+search, read, expand, navigate and list alike; deletes cannot reach across
+the class; dedup-by-hash is scoped within the class, so identical content
+under two classes is two documents with two owners. At startup the instance
+reports how many rows it is refusing to serve (a count, never names): that
+is the re-index signal when a class is declared over an existing database.
+
+Class enforcement is implemented for sqlite storage. Declaring a class with
+the `postgres`/`supabase` backend refuses at startup rather than serving
+unfiltered under a declaration that reads as a promise.
+
+Locality and class are orthogonal: locality says where bytes may go, class
+says who a row is for. A typical constrained seat sets both.
 
 ### Watch path format
 

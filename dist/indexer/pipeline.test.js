@@ -11,6 +11,49 @@ function mockEmbeddings() {
         generateBatch: async (texts) => texts.map(() => Array(384).fill(0.1)),
     };
 }
+describe('IndexPipeline provenance (P2)', () => {
+    const DB = '/tmp/doc-memory-provenance-test.db';
+    it('writes the instance class, owner and device onto every document', async () => {
+        if (existsSync(DB))
+            unlinkSync(DB);
+        const backend = new SQLiteBackend({ path: DB, dimension: 384 });
+        await backend.initialize();
+        try {
+            const pipeline = new IndexPipeline(backend, mockEmbeddings(), undefined, {
+                class: 'lab_shared',
+                ownerPrincipalId: 'kmertens',
+                device: 'kelvin',
+            });
+            writeFileSync(TEST_FILE, 'provenance ride-along');
+            await pipeline.indexFile(TEST_FILE, { source: 'directory' });
+            const [doc] = await backend.listDocuments();
+            expect(doc.metadata).toEqual({
+                class: 'lab_shared',
+                ownerPrincipalId: 'kmertens',
+                device: 'kelvin',
+            });
+        }
+        finally {
+            await backend.close();
+        }
+    });
+    it('writes no metadata when none is configured — the pre-P2 row, byte for byte', async () => {
+        if (existsSync(DB))
+            unlinkSync(DB);
+        const backend = new SQLiteBackend({ path: DB, dimension: 384 });
+        await backend.initialize();
+        try {
+            const pipeline = new IndexPipeline(backend, mockEmbeddings());
+            writeFileSync(TEST_FILE, 'no provenance');
+            await pipeline.indexFile(TEST_FILE, { source: 'directory' });
+            const [doc] = await backend.listDocuments();
+            expect(doc.metadata).toEqual({});
+        }
+        finally {
+            await backend.close();
+        }
+    });
+});
 describe('IndexPipeline', () => {
     let backend;
     let pipeline;

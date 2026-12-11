@@ -17,6 +17,7 @@ import { FileWatcher } from './indexer/watcher.js';
 import type { ExpansionLevel } from './types.js';
 import type { EventBus } from './events/bus.js';
 import { enforceLocality, type Locality } from './locality.js';
+import { provenanceFromEnv, assertClassEnforceable, type Provenance } from './classes.js';
 import { MemoryEventBus } from './events/memory.js';
 import { formatSearchResults, formatPageRange, formatDocumentList, formatErrorMessage } from './core/format.js';
 import { expandHome } from './core/util.js';
@@ -260,7 +261,10 @@ export class DocMemoryServer {
   }
 }
 
-async function createStorage(dimension?: number): Promise<StorageBackend> {
+async function createStorage(
+  dimension?: number,
+  instanceClass?: string,
+): Promise<StorageBackend> {
   const storageType = process.env.DOC_MEMORY_STORAGE || 'sqlite';
 
   if (storageType === 'postgres' || storageType === 'supabase') {
@@ -283,7 +287,7 @@ async function createStorage(dimension?: number): Promise<StorageBackend> {
   }
 
   const dbPath = process.env.DOC_MEMORY_DB || '~/.doc-memory/index.db';
-  return new SQLiteBackend({ path: expandHome(dbPath), dimension });
+  return new SQLiteBackend({ path: expandHome(dbPath), dimension, instanceClass });
 }
 
 function createEmbeddings(locality: Locality = 'remote'): EmbeddingProvider {
@@ -318,11 +322,13 @@ function createEmbeddings(locality: Locality = 'remote'): EmbeddingProvider {
   return local;
 }
 
-async function startWatchers(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus): Promise<FileWatcher[]> {
+async function startWatchers(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus, provenance?: Provenance): Promise<FileWatcher[]> {
   const watchPaths = process.env.DOC_MEMORY_WATCH;
   if (!watchPaths) return [];
 
-  const pipeline = new IndexPipeline(storage, embeddings, events);
+  const pipeline = new IndexPipeline(
+    storage, embeddings, events, provenance as Record<string, string>,
+  );
   const watchers: FileWatcher[] = [];
 
   // Format: "path1:glob1,path2:glob2" or just "path1,path2"
@@ -354,8 +360,20 @@ async function main() {
   // whose configuration contradicts it refuses startup, listing every
   // violation at once (DOC_MEMORY_LOCALITY; unset means 'remote').
   const locality = enforceLocality();
+  // P2: one class per instance. Declaring it on a backend that cannot
+  // enforce it refuses here — unfiltered service under a declaration that
+  // reads as a promise is worse than either alone.
+  const provenance = provenanceFromEnv();
+  assertClassEnforceable(process.env.DOC_MEMORY_STORAGE || 'sqlite', provenance.class);
+  if (provenance.class && !provenance.ownerPrincipalId) {
+    console.error(
+      '[doc-memory] DOC_MEMORY_CLASS is set without DOC_MEMORY_PRINCIPAL_ID: ' +
+        'rows indexed now will carry no owner, and an owner cannot be ' +
+        'backfilled later. Set the principal the launcher asserts.',
+    );
+  }
   const embeddings = createEmbeddings(locality);
-  const storage = await createStorage(embeddings.dimension);
+  const storage = await createStorage(embeddings.dimension, provenance.class);
   if (locality !== 'remote') {
     // Prove the cached model NOW: with downloads pinned off, a cold cache
     // must refuse at startup, not at the first indexing request hours in.
@@ -364,7 +382,20 @@ async function main() {
   }
   const events = new MemoryEventBus();
 
-  const watchers = await startWatchers(storage, embeddings, events);
+  const watchers = await startWatchers(storage, embeddings, events, provenance);
+  if (provenance.class && 'outOfClassCount' in storage) {
+    const refused = await (storage as any).outOfClassCount();
+    if (refused > 0) {
+      // A count, never names: the number is the operator's re-index
+      // signal, and names would disclose what the wall hides.
+      console.error(
+        `[doc-memory] class=${provenance.class}: ${refused} document(s) in ` +
+          `this database carry another or no class and will not be served; ` +
+          `re-index them under this class, or run without a declaration.`,
+      );
+    }
+    console.error(`[doc-memory] serving class '${provenance.class}' only`);
+  }
 
   // Register cleanup before blocking on server.run()
   process.on('SIGTERM', () => { watchers.forEach(w => w.stop()); process.exit(0); });

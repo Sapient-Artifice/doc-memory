@@ -5,10 +5,17 @@ export class IndexPipeline {
     storage;
     embeddings;
     events;
-    constructor(storage, embeddings, events) {
+    provenance;
+    constructor(storage, embeddings, events, 
+    // The instance's class, owner principal and origin device (P2/§7):
+    // written onto every document, never a per-call choice — the class is
+    // the INSTANCE's, and a row written without owner and origin loses
+    // them for good.
+    provenance) {
         this.storage = storage;
         this.embeddings = embeddings;
         this.events = events;
+        this.provenance = provenance;
     }
     async indexFile(filepath, options) {
         const content = await readFile(filepath, 'utf-8');
@@ -53,6 +60,9 @@ export class IndexPipeline {
             filepath: meta.filepath,
             contentHash: meta.hash,
             indexedAt: new Date(),
+            metadata: this.provenance && Object.keys(this.provenance).length
+                ? { ...this.provenance }
+                : undefined,
         });
         const chunks = chunkTextWithMetadata(content, options.chunkOptions);
         const embeddings = await this.embeddings.generateBatch(chunks.map((c) => c.content));
