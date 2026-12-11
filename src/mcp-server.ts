@@ -16,6 +16,7 @@ import { IndexPipeline } from './indexer/pipeline.js';
 import { FileWatcher } from './indexer/watcher.js';
 import type { ExpansionLevel } from './types.js';
 import type { EventBus } from './events/bus.js';
+import { enforceLocality, type Locality } from './locality.js';
 import { MemoryEventBus } from './events/memory.js';
 import { formatSearchResults, formatPageRange, formatDocumentList, formatErrorMessage } from './core/format.js';
 import { expandHome } from './core/util.js';
@@ -285,12 +286,17 @@ async function createStorage(dimension?: number): Promise<StorageBackend> {
   return new SQLiteBackend({ path: expandHome(dbPath), dimension });
 }
 
-function createEmbeddings(): EmbeddingProvider {
+function createEmbeddings(locality: Locality = 'remote'): EmbeddingProvider {
   const pythonUrl = process.env.PYTHON_SERVICE_URL;
   const model = process.env.DOC_MEMORY_MODEL || 'Xenova/all-MiniLM-L6-v2';
   const embeddingProvider = process.env.DOC_MEMORY_EMBEDDINGS; // 'local', 'python', or unset
 
-  const local = new TransformersJsEmbeddings({ model });
+  // A constrained instance must not fetch a model from the Hub at runtime
+  // (remote egress by another name); it runs on the cache or not at all.
+  const local = new TransformersJsEmbeddings({
+    model,
+    allowRemoteModels: locality === 'remote' ? undefined : false,
+  });
 
   // Explicit choice
   if (embeddingProvider === 'local') {
@@ -344,8 +350,18 @@ async function startWatchers(storage: StorageBackend, embeddings: EmbeddingProvi
 }
 
 async function main() {
-  const embeddings = createEmbeddings();
+  // The locality gate runs before anything is constructed: a declaration
+  // whose configuration contradicts it refuses startup, listing every
+  // violation at once (DOC_MEMORY_LOCALITY; unset means 'remote').
+  const locality = enforceLocality();
+  const embeddings = createEmbeddings(locality);
   const storage = await createStorage(embeddings.dimension);
+  if (locality !== 'remote') {
+    // Prove the cached model NOW: with downloads pinned off, a cold cache
+    // must refuse at startup, not at the first indexing request hours in.
+    await embeddings.generate('doc-memory locality preflight');
+    console.error(`[doc-memory] locality=${locality}: egress checked, model cache verified`);
+  }
   const events = new MemoryEventBus();
 
   const watchers = await startWatchers(storage, embeddings, events);
@@ -364,5 +380,11 @@ const isEntrypoint = process.argv[1] && (
   import.meta.url === `file://${process.argv[1]}`
 );
 if (isEntrypoint) {
-  main().catch(console.error);
+  main().catch((err) => {
+    // A refused start must LOOK refused: swallowing the rejection exited 0,
+    // so a supervisor (launchd, systemd) believed a seat was up that never
+    // served — the locality gate's refusal would have been invisible.
+    console.error(err);
+    process.exit(1);
+  });
 }

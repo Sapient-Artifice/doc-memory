@@ -18637,6 +18637,7 @@ var MODEL_DIMENSIONS = {
 var TransformersJsEmbeddings = class {
   modelId;
   maxChars;
+  allowRemoteModels;
   pipeline = null;
   dimension;
   constructor(config2 = {}) {
@@ -18647,10 +18648,14 @@ var TransformersJsEmbeddings = class {
     }
     this.dimension = config2.dimension || knownDim || 384;
     this.maxChars = config2.maxChars || 2e3;
+    this.allowRemoteModels = config2.allowRemoteModels;
   }
   async getPipeline() {
     if (!this.pipeline) {
-      const { pipeline } = await import("@huggingface/transformers");
+      const { pipeline, env } = await import("@huggingface/transformers");
+      if (this.allowRemoteModels === false) {
+        env.allowRemoteModels = false;
+      }
       this.pipeline = await pipeline("feature-extraction", this.modelId);
     }
     return this.pipeline;
@@ -26773,6 +26778,80 @@ var FileWatcher = class {
   }
 };
 
+// src/locality.ts
+var CANONICAL = ["device", "lan", "remote"];
+function declaredLocality(env = process.env) {
+  const raw = env.DOC_MEMORY_LOCALITY;
+  if (raw === void 0 || raw === "") return "remote";
+  if (CANONICAL.includes(raw)) return raw;
+  throw new Error(
+    `DOC_MEMORY_LOCALITY must be 'device', 'lan' or 'remote' (unset means 'remote', the narrowest view); got '${raw}'`
+  );
+}
+function isLoopbackHost(host) {
+  if (host === "localhost" || host === "::1") return true;
+  const m = host.match(/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/);
+  return m !== null;
+}
+function isLanHost(host) {
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const m = host.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  if (host.endsWith(".local")) return true;
+  if (/^f[cd][0-9a-f]{2}:/i.test(host)) return true;
+  return false;
+}
+function urlClass(url) {
+  let host;
+  try {
+    host = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  } catch {
+    return "remote";
+  }
+  if (isLoopbackHost(host)) return "loopback";
+  if (isLanHost(host)) return "lan";
+  return "remote";
+}
+function permits(locality, cls) {
+  if (locality === "remote") return true;
+  if (locality === "lan") return cls !== "remote";
+  return cls === "loopback";
+}
+function egressViolations(locality, env = process.env) {
+  const violations = [];
+  const check2 = (name, url) => {
+    if (!url) return;
+    const cls = urlClass(url);
+    if (!permits(locality, cls)) {
+      violations.push(
+        `${name}=${url} is a ${cls} destination, but this instance declares DOC_MEMORY_LOCALITY=${locality}; a ${locality} instance may not send content there. Point it at a ${locality === "device" ? "loopback" : "loopback or LAN"} address, or raise the declaration deliberately.`
+      );
+    }
+  };
+  check2("PYTHON_SERVICE_URL", env.PYTHON_SERVICE_URL);
+  const storage = env.DOC_MEMORY_STORAGE;
+  if (storage === "postgres" || storage === "supabase") {
+    const url = env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL;
+    check2("SUPABASE_URL", url);
+  }
+  return violations;
+}
+function enforceLocality(env = process.env) {
+  const locality = declaredLocality(env);
+  const violations = egressViolations(locality, env);
+  if (violations.length > 0) {
+    throw new Error(
+      `doc-memory refuses to start: the configuration's egress is looser than its declared locality.
+  - ${violations.join("\n  - ")}`
+    );
+  }
+  return locality;
+}
+
 // src/events/memory.ts
 var MemoryEventBus = class {
   handlers = /* @__PURE__ */ new Map();
@@ -27075,11 +27154,14 @@ async function createStorage(dimension) {
   const dbPath = process.env.DOC_MEMORY_DB || "~/.doc-memory/index.db";
   return new SQLiteBackend({ path: expandHome(dbPath), dimension });
 }
-function createEmbeddings() {
+function createEmbeddings(locality = "remote") {
   const pythonUrl = process.env.PYTHON_SERVICE_URL;
   const model = process.env.DOC_MEMORY_MODEL || "Xenova/all-MiniLM-L6-v2";
   const embeddingProvider = process.env.DOC_MEMORY_EMBEDDINGS;
-  const local = new TransformersJsEmbeddings({ model });
+  const local = new TransformersJsEmbeddings({
+    model,
+    allowRemoteModels: locality === "remote" ? void 0 : false
+  });
   if (embeddingProvider === "local") {
     return local;
   }
@@ -27119,8 +27201,13 @@ async function startWatchers(storage, embeddings, events) {
   return watchers;
 }
 async function main() {
-  const embeddings = createEmbeddings();
+  const locality = enforceLocality();
+  const embeddings = createEmbeddings(locality);
   const storage = await createStorage(embeddings.dimension);
+  if (locality !== "remote") {
+    await embeddings.generate("doc-memory locality preflight");
+    console.error(`[doc-memory] locality=${locality}: egress checked, model cache verified`);
+  }
   const events = new MemoryEventBus();
   const watchers = await startWatchers(storage, embeddings, events);
   process.on("SIGTERM", () => {
@@ -27136,7 +27223,10 @@ async function main() {
 }
 var isEntrypoint = process.argv[1] && (import.meta.url.endsWith(process.argv[1]) || import.meta.url === `file://${process.argv[1]}`);
 if (isEntrypoint) {
-  main().catch(console.error);
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
 }
 export {
   DocMemoryServer,
