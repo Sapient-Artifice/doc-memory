@@ -46,9 +46,23 @@ export interface Chunk {
  */
 export type SearchResult = RetrievedChunk;
 
+/**
+ * The typed request scope (P3). `class` is ENFORCED by storage — the same
+ * positive rule as the instance's own class, per request; `principal` names
+ * the requester and rides through for the membership step (recorded, not
+ * yet an authorization input). Extra keys stay opaque to core, exactly as
+ * the old untyped scope promised its plugins.
+ */
+export interface RetrievalScope {
+  class?: string;
+  principal?: string;
+  [key: string]: unknown;
+}
+
 export interface HybridSearchOptions {
   limit?: number;
   source?: string;
+  scope?: RetrievalScope;
   recencyWeight?: number;
   recencyHalfLife?: number;
   /** Minimum cosine similarity for a vector hit (default 0.7). */

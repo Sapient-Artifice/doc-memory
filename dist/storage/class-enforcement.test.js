@@ -134,6 +134,50 @@ describe('class enforcement (sqlite)', () => {
         await backend.initialize();
         expect(await backend.getDocument(rows.theirs.id)).not.toBeNull();
     });
+    it('a request scope narrows an UNDECLARED instance too (P3)', async () => {
+        // The scope is how an injected retriever (or a future front door)
+        // asks the storage layer to enforce per request what a declared
+        // instance enforces globally. Same positive rule, same wall.
+        backend = new SQLiteBackend({ path: TEST_DB, dimension: 8 });
+        await backend.initialize();
+        const rows = await seed(backend);
+        const scoped = await backend.hybridSearch('seeding', VEC, {
+            limit: 10,
+            scope: { class: 'private', principal: 'whoever', extra: 'opaque' },
+        });
+        expect(scoped.map((r) => r.documentId)).toEqual([rows.theirs.id]);
+        const unscoped = await backend.hybridSearch('seeding', VEC, { limit: 10 });
+        expect(unscoped.length).toBe(3);
+        const fts = await backend.searchFTS('seeding', 10, undefined, {
+            class: 'lab_shared',
+        });
+        expect(fts.map((r) => r.documentId)).toEqual([rows.ours.id]);
+        const vec = await backend.searchVector(VEC, 10, 0.0, undefined, {
+            class: 'lab_shared',
+        });
+        expect(vec.map((r) => r.documentId)).toEqual([rows.ours.id]);
+    });
+    it('a scope outside a declared instance intersects to nothing', async () => {
+        // Both walls apply: the instance's class AND the request's. Disagreement
+        // yields the empty set — never the wider of the two.
+        backend = new SQLiteBackend({
+            path: TEST_DB,
+            dimension: 8,
+            instanceClass: 'lab_shared',
+        });
+        await backend.initialize();
+        await seed(backend);
+        const crossed = await backend.hybridSearch('seeding', VEC, {
+            limit: 10,
+            scope: { class: 'private' },
+        });
+        expect(crossed).toEqual([]);
+        const agreeing = await backend.hybridSearch('seeding', VEC, {
+            limit: 10,
+            scope: { class: 'lab_shared' },
+        });
+        expect(agreeing.length).toBe(1);
+    });
     it('reports how many rows it is refusing to serve', async () => {
         backend = new SQLiteBackend({
             path: TEST_DB,

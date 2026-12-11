@@ -13,6 +13,9 @@ import { FallbackEmbeddings } from './embeddings/fallback.js';
 import type { StorageBackend } from './storage/interface.js';
 import type { EmbeddingProvider } from './embeddings/interface.js';
 import { IndexPipeline } from './indexer/pipeline.js';
+import { BaseRetriever } from './retrievers/base.js';
+import type { Retriever } from './retriever.js';
+import type { RetrievalScope } from './types.js';
 import { FileWatcher } from './indexer/watcher.js';
 import type { ExpansionLevel } from './types.js';
 import type { EventBus } from './events/bus.js';
@@ -54,10 +57,22 @@ export class DocMemoryServer {
   private server: Server;
   private storage: StorageBackend;
   private embeddings: EmbeddingProvider;
+  private retriever: Retriever;
+  private instanceScope?: RetrievalScope;
 
-  constructor(storage: StorageBackend, embeddings: EmbeddingProvider) {
+  constructor(
+    storage: StorageBackend,
+    embeddings: EmbeddingProvider,
+    // P3: the tools go through a Retriever, so an injected enforcing one
+    // covers MCP clients and library callers alike — before this, the
+    // search tool called storage directly and a plugin never saw it.
+    retriever?: Retriever,
+    instanceScope?: RetrievalScope,
+  ) {
     this.storage = storage;
     this.embeddings = embeddings;
+    this.retriever = retriever ?? new BaseRetriever(embeddings, storage);
+    this.instanceScope = instanceScope;
     this.server = new Server(
       { name: 'doc-memory', version: '0.1.0' },
       { capabilities: { tools: {} } }
@@ -158,12 +173,16 @@ export class DocMemoryServer {
   }
 
   private async handleSearch(args: z.infer<typeof SearchSchema>) {
-    const embedding = await this.embeddings.generate(args.query);
-    const results = await this.storage.hybridSearch(args.query, embedding, {
+    const results = await this.retriever.search({
+      query: args.query,
       limit: args.limit,
       source: args.source,
+      // The instance's own scope rides every tool request; a caller cannot
+      // substitute another (the tool schema has no scope input — the class
+      // is the instance's, as everywhere since P2).
+      scope: this.instanceScope,
       recencyWeight: args.recency_weight,
-      recencyHalfLife: args.recency_half_life,
+      recencyHalfLifeDays: args.recency_half_life,
     });
 
     return {
@@ -382,6 +401,9 @@ async function main() {
   }
   const events = new MemoryEventBus();
 
+  // Initialize BEFORE the class report and the watchers: both touch the
+  // database, and run()'s own initialize is now an idempotent re-entry.
+  await storage.initialize();
   const watchers = await startWatchers(storage, embeddings, events, provenance);
   if (provenance.class && 'outOfClassCount' in storage) {
     const refused = await (storage as any).outOfClassCount();
@@ -401,7 +423,10 @@ async function main() {
   process.on('SIGTERM', () => { watchers.forEach(w => w.stop()); process.exit(0); });
   process.on('SIGINT', () => { watchers.forEach(w => w.stop()); process.exit(0); });
 
-  const server = new DocMemoryServer(storage, embeddings);
+  const instanceScope: RetrievalScope | undefined = provenance.class
+    ? { class: provenance.class, principal: provenance.ownerPrincipalId }
+    : undefined;
+  const server = new DocMemoryServer(storage, embeddings, undefined, instanceScope);
   await server.run();
 }
 

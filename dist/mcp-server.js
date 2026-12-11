@@ -18137,14 +18137,18 @@ var SQLiteBackend = class {
    * EVERY read (chunk reads join documents to get it), so the positive
    * rule has one spelling. Empty when no class is declared.
    */
-  classWall(alias) {
-    if (!this.instanceClass) return { sql: "", params: [] };
+  classWall(alias, scope) {
+    const classes = [this.instanceClass, scope?.class].filter(
+      (c) => typeof c === "string" && c.length > 0
+    );
+    if (classes.length === 0) return { sql: "", params: [] };
     return {
-      sql: ` AND json_extract(${alias}.metadata, '$.class') = ?`,
-      params: [this.instanceClass]
+      sql: ` AND json_extract(${alias}.metadata, '$.class') = ?`.repeat(classes.length),
+      params: classes
     };
   }
   async initialize() {
+    if (this.db) return;
     const { default: BetterSqlite3 } = await import("better-sqlite3");
     const sqliteVec = await import("sqlite-vec");
     mkdirSync(dirname(this.path), { recursive: true });
@@ -18315,8 +18319,8 @@ var SQLiteBackend = class {
     `).all(documentId, index - window, index + window, ...wall.params);
     return rows.map(this.rowToChunk);
   }
-  async searchFTS(query, limit, source) {
-    const wall = this.classWall("d");
+  async searchFTS(query, limit, source, scope) {
+    const wall = this.classWall("d", scope);
     const sql = `
       SELECT f.document_id, f.chunk_index, f.content, d.filename,
              c.id as chunk_id, bm25(chunks_fts) as score
@@ -18341,9 +18345,9 @@ var SQLiteBackend = class {
       sources: { fts: idx + 1 }
     }));
   }
-  async searchVector(embedding, limit, threshold = 0.7, source) {
-    const wall = this.classWall("d");
-    const fetchLimit = source || this.instanceClass ? limit * 3 : limit;
+  async searchVector(embedding, limit, threshold = 0.7, source, scope) {
+    const wall = this.classWall("d", scope);
+    const fetchLimit = source || this.instanceClass || scope?.class ? limit * 3 : limit;
     const rows = this.db.prepare(`
       SELECT v.id, v.distance, c.document_id, c.chunk_index, c.content, d.filename, d.source
       FROM chunks_vec v
@@ -18365,8 +18369,8 @@ var SQLiteBackend = class {
   async hybridSearch(query, embedding, options = {}) {
     const limit = options.limit || 10;
     const [ftsResults, vectorResults] = await Promise.all([
-      this.searchFTS(query, limit * 2, options.source),
-      this.searchVector(embedding, limit * 2, options.vectorThreshold, options.source)
+      this.searchFTS(query, limit * 2, options.source, options.scope),
+      this.searchVector(embedding, limit * 2, options.vectorThreshold, options.source, options.scope)
     ]);
     const enriched = (results) => {
       if (!options.recencyWeight) return results;
@@ -19012,6 +19016,26 @@ var IndexPipeline = class {
       });
     }
     return doc.id;
+  }
+};
+
+// src/retrievers/base.ts
+var BaseRetriever = class {
+  constructor(embeddings, storage) {
+    this.embeddings = embeddings;
+    this.storage = storage;
+  }
+  async search(req) {
+    const embedding = await this.embeddings.generate(req.query);
+    return this.storage.hybridSearch(req.query, embedding, {
+      limit: req.limit,
+      source: req.source,
+      // FORWARDED, not dropped (P3): an enforcing storage layer is useless
+      // if the default retriever strips the scope on the way there.
+      scope: req.scope,
+      recencyWeight: req.recencyWeight,
+      recencyHalfLife: req.recencyHalfLifeDays
+    });
   }
 };
 
@@ -27025,9 +27049,13 @@ var DocMemoryServer = class {
   server;
   storage;
   embeddings;
-  constructor(storage, embeddings) {
+  retriever;
+  instanceScope;
+  constructor(storage, embeddings, retriever, instanceScope) {
     this.storage = storage;
     this.embeddings = embeddings;
+    this.retriever = retriever ?? new BaseRetriever(embeddings, storage);
+    this.instanceScope = instanceScope;
     this.server = new Server(
       { name: "doc-memory", version: "0.1.0" },
       { capabilities: { tools: {} } }
@@ -27123,12 +27151,16 @@ var DocMemoryServer = class {
     });
   }
   async handleSearch(args) {
-    const embedding = await this.embeddings.generate(args.query);
-    const results = await this.storage.hybridSearch(args.query, embedding, {
+    const results = await this.retriever.search({
+      query: args.query,
       limit: args.limit,
       source: args.source,
+      // The instance's own scope rides every tool request; a caller cannot
+      // substitute another (the tool schema has no scope input — the class
+      // is the instance's, as everywhere since P2).
+      scope: this.instanceScope,
       recencyWeight: args.recency_weight,
-      recencyHalfLife: args.recency_half_life
+      recencyHalfLifeDays: args.recency_half_life
     });
     return {
       content: [{ type: "text", text: formatSearchResults(results) }]
@@ -27300,6 +27332,7 @@ async function main() {
     console.error(`[doc-memory] locality=${locality}: egress checked, model cache verified`);
   }
   const events = new MemoryEventBus();
+  await storage.initialize();
   const watchers = await startWatchers(storage, embeddings, events, provenance);
   if (provenance.class && "outOfClassCount" in storage) {
     const refused = await storage.outOfClassCount();
@@ -27318,7 +27351,8 @@ async function main() {
     watchers.forEach((w) => w.stop());
     process.exit(0);
   });
-  const server = new DocMemoryServer(storage, embeddings);
+  const instanceScope = provenance.class ? { class: provenance.class, principal: provenance.ownerPrincipalId } : void 0;
+  const server = new DocMemoryServer(storage, embeddings, void 0, instanceScope);
   await server.run();
 }
 var isEntrypoint = process.argv[1] && (import.meta.url.endsWith(process.argv[1]) || import.meta.url === `file://${process.argv[1]}`);

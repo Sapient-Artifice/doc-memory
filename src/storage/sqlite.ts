@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
 import type { StorageBackend } from './interface.js';
-import type { Document, Chunk, SearchResult, HybridSearchOptions, ExpandedChunk, ExpansionLevel } from '../types.js';
+import type { Document, Chunk, SearchResult, HybridSearchOptions, ExpandedChunk, ExpansionLevel, RetrievalScope } from '../types.js';
 import { combineHybridResults, chunkKey } from '../core/search.js';
 import { sanitizeFtsQuery } from '../core/fts-query.js';
 import { expansionWindowSize, assembleExpandedChunk } from '../core/expand.js';
@@ -41,15 +41,25 @@ export class SQLiteBackend implements StorageBackend {
    * EVERY read (chunk reads join documents to get it), so the positive
    * rule has one spelling. Empty when no class is declared.
    */
-  private classWall(alias: string): { sql: string; params: string[] } {
-    if (!this.instanceClass) return { sql: '', params: [] };
+  private classWall(alias: string, scope?: RetrievalScope): { sql: string; params: string[] } {
+    // Two independent conjuncts, same positive rule: the INSTANCE's class
+    // (P2, global) and the REQUEST's (P3, per call). Both present and
+    // disagreeing intersect to nothing — never the wider of the two.
+    const classes = [this.instanceClass, scope?.class].filter(
+      (c): c is string => typeof c === 'string' && c.length > 0,
+    );
+    if (classes.length === 0) return { sql: '', params: [] };
     return {
-      sql: ` AND json_extract(${alias}.metadata, '$.class') = ?`,
-      params: [this.instanceClass],
+      sql: ` AND json_extract(${alias}.metadata, '$.class') = ?`.repeat(classes.length),
+      params: classes,
     };
   }
 
   async initialize(): Promise<void> {
+    // Idempotent: main() initializes early (the startup class report and
+    // any watcher indexing need a live handle) and run() initializes again
+    // on the common path; a second call must not leak a connection.
+    if (this.db) return;
     const { default: BetterSqlite3 } = await import('better-sqlite3');
     const sqliteVec = await import('sqlite-vec');
     mkdirSync(dirname(this.path), { recursive: true });
@@ -247,8 +257,8 @@ export class SQLiteBackend implements StorageBackend {
     return rows.map(this.rowToChunk);
   }
 
-  async searchFTS(query: string, limit: number, source?: string): Promise<SearchResult[]> {
-    const wall = this.classWall('d');
+  async searchFTS(query: string, limit: number, source?: string, scope?: RetrievalScope): Promise<SearchResult[]> {
+    const wall = this.classWall('d', scope);
     const sql = `
       SELECT f.document_id, f.chunk_index, f.content, d.filename,
              c.id as chunk_id, bm25(chunks_fts) as score
@@ -277,11 +287,11 @@ export class SQLiteBackend implements StorageBackend {
     }));
   }
 
-  async searchVector(embedding: number[], limit: number, threshold = 0.7, source?: string): Promise<SearchResult[]> {
+  async searchVector(embedding: number[], limit: number, threshold = 0.7, source?: string, scope?: RetrievalScope): Promise<SearchResult[]> {
     // Fetch extra results when filtering by source or class, since the
     // kNN runs before either conjunct discards rows.
-    const wall = this.classWall('d');
-    const fetchLimit = source || this.instanceClass ? limit * 3 : limit;
+    const wall = this.classWall('d', scope);
+    const fetchLimit = source || this.instanceClass || scope?.class ? limit * 3 : limit;
     const rows = this.db.prepare(`
       SELECT v.id, v.distance, c.document_id, c.chunk_index, c.content, d.filename, d.source
       FROM chunks_vec v
@@ -308,8 +318,8 @@ export class SQLiteBackend implements StorageBackend {
   async hybridSearch(query: string, embedding: number[], options: HybridSearchOptions = {}): Promise<SearchResult[]> {
     const limit = options.limit || 10;
     const [ftsResults, vectorResults] = await Promise.all([
-      this.searchFTS(query, limit * 2, options.source),
-      this.searchVector(embedding, limit * 2, options.vectorThreshold, options.source),
+      this.searchFTS(query, limit * 2, options.source, options.scope),
+      this.searchVector(embedding, limit * 2, options.vectorThreshold, options.source, options.scope),
     ]);
 
     // Thread indexedAt onto results so the pure combiner can apply recency decay
