@@ -368,6 +368,22 @@ request scope and a declared instance class both apply; disagreement
 intersects to nothing, never the wider of the two. Extra scope keys remain
 opaque to core, as the plugin contract always promised.
 
+### Deletions reach the index
+
+A watched file that is deleted leaves the index: the watcher handles
+`unlink` (any pending re-index for the path is cancelled), the document,
+its chunks and both search indexes go, and `document:deleted` is emitted.
+The startup scan also reconciles each watch root — rows under the root
+whose file vanished while nothing was watching are removed; rows from
+other roots or sources are untouched.
+
+Deduplication is scoped to the path: identical content at two paths is two
+documents, each indexed, found and deleted on its own. (Previously one row
+served both paths, so deleting one file either kept its content searchable
+forever or made the surviving file unfindable — and under a declared class
+the two paths may belong to different owners.) The cost is embedding
+duplicate content once per path; correctness of deletion owns that trade.
+
 ### Watch path format
 
 `DOC_MEMORY_WATCH` accepts comma-separated entries. Each entry is `path:glob` or just `path` (defaults to `**/*`):

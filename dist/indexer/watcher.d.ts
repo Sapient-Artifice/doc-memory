@@ -15,6 +15,7 @@ export declare class FileWatcher {
     private scan;
     shouldIndex(path: string): boolean;
     private handleChange;
+    private handleUnlink;
     stop(): void;
 }
 //# sourceMappingURL=watcher.d.ts.map
