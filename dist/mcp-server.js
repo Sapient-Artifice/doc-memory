@@ -18953,32 +18953,62 @@ var IndexPipeline = class {
   async indexFile(filepath, options) {
     const content = await readFile(filepath, "utf-8");
     const hash = createHash("sha256").update(content).digest("hex");
-    if (await this.isAlreadyIndexed(hash)) return null;
-    const filename = filepath.split("/").pop() || filepath;
-    const stale = await this.storage.getDocumentByFilepath(filepath);
-    if (stale && stale.contentHash !== hash) {
-      await this.storage.deleteDocument(stale.id);
+    const existing = await this.storage.getDocumentByFilepath(filepath);
+    if (existing) {
+      if (existing.contentHash === hash) {
+        const chunks = await this.storage.getChunks(existing.id);
+        if (chunks.length > 0) return null;
+      }
+      await this.storage.deleteDocument(existing.id);
     }
+    const filename = filepath.split("/").pop() || filepath;
     return this.persist(content, options, { filename, filepath, hash });
+  }
+  /**
+   * A deleted or retracted file leaves the index (P4): the row, its
+   * chunks and both search indexes go, and `document:deleted` is emitted
+   * for anything projecting this index. An unindexed path is a silent
+   * no-op; under a declared class (P2) a row outside the class is
+   * unreachable here too, so one instance's watcher cannot delete
+   * another's rows. On the substrate side retraction keeps its tombstone
+   * and audit — those live with the blob custodian, not in this index.
+   */
+  async removeFile(filepath) {
+    const doc = await this.storage.getDocumentByFilepath(filepath);
+    if (!doc) return;
+    await this.storage.deleteDocument(doc.id);
+    if (this.events) {
+      await this.events.emit({
+        type: "document:deleted",
+        docId: doc.id,
+        filename: doc.filename
+      });
+    }
+  }
+  /**
+   * Remove index rows whose files vanished while nothing watched: the
+   * unlink handler only hears deletions while the seat is up. Scoped to
+   * the given root and source label — rows indexed another way or from
+   * another root are not this watcher's business.
+   */
+  async reconcileRoot(root, present, source) {
+    const prefix = root.endsWith("/") ? root : root + "/";
+    for (const doc of await this.storage.listDocuments(source)) {
+      if (!doc.filepath || !doc.filepath.startsWith(prefix)) continue;
+      if (!present.has(doc.filepath)) {
+        await this.removeFile(doc.filepath);
+      }
+    }
   }
   async indexText(text, filename, options) {
     const hash = createHash("sha256").update(text).digest("hex");
-    if (await this.isAlreadyIndexed(hash)) return null;
+    const existing = await this.storage.getDocumentByFilename(filename);
+    if (existing && existing.contentHash === hash) {
+      const chunks = await this.storage.getChunks(existing.id);
+      if (chunks.length > 0) return null;
+      await this.storage.deleteDocument(existing.id);
+    }
     return this.persist(text, options, { filename, hash });
-  }
-  /**
-   * True only when this exact content is *fully* indexed. A leftover document
-   * row with zero chunks (a previous attempt that failed after the document
-   * was saved but before chunks were written) is deleted here so re-indexing
-   * can recover, instead of being permanently blocked by the hash check.
-   */
-  async isAlreadyIndexed(hash) {
-    const existing = await this.storage.getDocumentByHash(hash);
-    if (!existing) return false;
-    const chunks = await this.storage.getChunks(existing.id);
-    if (chunks.length > 0) return true;
-    await this.storage.deleteDocument(existing.id);
-    return false;
   }
   async persist(content, options, meta) {
     const doc = await this.storage.saveDocument({
@@ -26811,6 +26841,8 @@ var FileWatcher = class {
     });
     this.watcher.on("add", (path2) => this.handleChange(path2));
     this.watcher.on("change", (path2) => this.handleChange(path2));
+    this.watcher.on("unlink", (path2) => this.handleUnlink(path2));
+    await new Promise((resolve3) => this.watcher.once("ready", resolve3));
   }
   async scan() {
     for (const basePath of this.config.paths) {
@@ -26822,6 +26854,15 @@ var FileWatcher = class {
         } catch (err) {
           console.error(`Failed to index ${file}:`, err);
         }
+      }
+      try {
+        await this.pipeline.reconcileRoot(
+          basePath,
+          new Set(files),
+          this.indexOptions.source
+        );
+      } catch (err) {
+        console.error(`Failed to reconcile ${basePath}:`, err);
       }
     }
   }
@@ -26843,6 +26884,17 @@ var FileWatcher = class {
       }
     }, this.config.debounceMs || 500);
     this.debounceTimers.set(path2, timer);
+  }
+  handleUnlink(path2) {
+    if (!this.shouldIndex(path2)) return;
+    const pending = this.debounceTimers.get(path2);
+    if (pending) {
+      clearTimeout(pending);
+      this.debounceTimers.delete(path2);
+    }
+    this.pipeline.removeFile(path2).catch((err) => {
+      console.error(`Failed to remove ${path2} from the index:`, err);
+    });
   }
   stop() {
     this.watcher?.close();
