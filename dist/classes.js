@@ -12,6 +12,7 @@
  * the same reasoning as row timestamps, and even one user's rig has
  * several devices. Absent fields are omitted, never invented.
  */
+import { declaredLocality } from './locality.js';
 // Anchored both ends; agrees with mage-memory's visibility_classes CHECK
 // (lowercase start, [a-z0-9_]*, at most 64).
 const CLASS_ID = /^[a-z][a-z0-9_]{0,63}$/;
@@ -43,6 +44,55 @@ export function provenanceFromEnv(env = process.env) {
  * combination, worse than either alone. Refuse until that backend grows
  * the same wall.
  */
+/**
+ * Why this deployment counts as INTEGRATED (P5): it declared a class or a
+ * constrained locality, i.e. it made a promise about who content is for or
+ * how far it travels. Null for the undeclared standalone tool, which keeps
+ * every documented use case exactly as it was.
+ */
+export function integrationReason(env = process.env) {
+    const cls = declaredClass(env);
+    if (cls)
+        return `DOC_MEMORY_CLASS=${cls}`;
+    const locality = declaredLocality(env);
+    if (locality !== 'remote')
+        return `DOC_MEMORY_LOCALITY=${locality}`;
+    return null;
+}
+/**
+ * P5, decided as option (a) (mage-memory PR #31 §9 Q4): the chat use case
+ * is OFF for integrated deployments. A transcript is a second copy of
+ * everything the chat read, at whatever class — indexing it flattens every
+ * boundary this instance declares. Option (c), indexing a transcript at
+ * the strictest class it touched, is the end state once the host can say
+ * which classes a chat touched; until then the honest move is refusal.
+ *
+ * The documented use case watches the transcript STORE (`.claude/projects`),
+ * so the startup check names that store — not a glob guessing game. The
+ * `source: 'chat'` API door is gated separately in the pipeline.
+ */
+export function transcriptWatchViolations(env = process.env) {
+    const reason = integrationReason(env);
+    if (!reason)
+        return [];
+    const watch = env.DOC_MEMORY_WATCH;
+    if (!watch)
+        return [];
+    const violations = [];
+    for (const entry of watch.split(',').map((s) => s.trim()).filter(Boolean)) {
+        const path = entry.includes(':') ? entry.split(':', 1)[0] : entry;
+        if (path.includes('.claude/projects')) {
+            violations.push(`DOC_MEMORY_WATCH entry '${entry}' points into the chat-transcript ` +
+                `store (.claude/projects), but this instance declares ${reason}: ` +
+                `a transcript is a second copy of everything the chat read, at ` +
+                `whatever class, and indexing it here would flatten that ` +
+                `boundary. The chat use case returns when transcripts can be ` +
+                `indexed at the strictest class they touched; until then run it ` +
+                `on an undeclared instance or drop the entry.`);
+        }
+    }
+    return violations;
+}
 export function assertClassEnforceable(storageType, cls) {
     if (!cls)
         return;

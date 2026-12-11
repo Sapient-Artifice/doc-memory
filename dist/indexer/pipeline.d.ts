@@ -12,7 +12,9 @@ export declare class IndexPipeline {
     private embeddings;
     private events?;
     private provenance?;
-    constructor(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus | undefined, provenance?: Record<string, string> | undefined);
+    private integrationReason?;
+    constructor(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus | undefined, provenance?: Record<string, string> | undefined, integrationReason?: string | undefined);
+    private refuseChatSourceIfIntegrated;
     indexFile(filepath: string, options: IndexOptions): Promise<string | null>;
     /**
      * A deleted or retracted file leaves the index (P4): the row, its

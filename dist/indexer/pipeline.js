@@ -6,18 +6,35 @@ export class IndexPipeline {
     embeddings;
     events;
     provenance;
+    integrationReason;
     constructor(storage, embeddings, events, 
     // The instance's class, owner principal and origin device (P2/§7):
     // written onto every document, never a per-call choice — the class is
     // the INSTANCE's, and a row written without owner and origin loses
     // them for good.
-    provenance) {
+    provenance, 
+    // Non-null when the deployment is integrated (P5): the declaration
+    // that makes chat-source indexing refused here, named so the refusal
+    // can say why. The startup watch check covers the documented
+    // transcript-store pattern; this covers every API path.
+    integrationReason) {
         this.storage = storage;
         this.embeddings = embeddings;
         this.events = events;
         this.provenance = provenance;
+        this.integrationReason = integrationReason;
+    }
+    refuseChatSourceIfIntegrated(source) {
+        if (source === 'chat' && this.integrationReason) {
+            throw new Error(`chat-source indexing is off for integrated deployments (this ` +
+                `instance declares ${this.integrationReason}): a transcript is a ` +
+                `second copy of everything the chat read, at whatever class. It ` +
+                `returns when transcripts can be indexed at the strictest class ` +
+                `they touched.`);
+        }
     }
     async indexFile(filepath, options) {
+        this.refuseChatSourceIfIntegrated(options.source);
         const content = await readFile(filepath, 'utf-8');
         const hash = createHash('sha256').update(content).digest('hex');
         // Dedup is scoped to THE PATH (P4). The old cross-path hash dedup
@@ -79,6 +96,7 @@ export class IndexPipeline {
         }
     }
     async indexText(text, filename, options) {
+        this.refuseChatSourceIfIntegrated(options.source);
         const hash = createHash('sha256').update(text).digest('hex');
         // Same scoping as indexFile, keyed on the filename a pathless text has.
         const existing = await this.storage.getDocumentByFilename(filename);
