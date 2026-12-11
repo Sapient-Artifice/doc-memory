@@ -11,7 +11,8 @@ export declare class IndexPipeline {
     private storage;
     private embeddings;
     private events?;
-    constructor(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus | undefined);
+    private provenance?;
+    constructor(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus | undefined, provenance?: Record<string, string> | undefined);
     indexFile(filepath: string, options: IndexOptions): Promise<string | null>;
     indexText(text: string, filename: string, options: IndexOptions): Promise<string | null>;
     /**

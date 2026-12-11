@@ -18126,9 +18126,23 @@ var SQLiteBackend = class {
   db;
   dimension;
   path;
+  instanceClass;
   constructor(config2) {
     this.dimension = config2.dimension || 384;
     this.path = config2.path;
+    this.instanceClass = config2.instanceClass;
+  }
+  /**
+   * The class wall, as a SQL conjunct over a documents alias. Appended to
+   * EVERY read (chunk reads join documents to get it), so the positive
+   * rule has one spelling. Empty when no class is declared.
+   */
+  classWall(alias) {
+    if (!this.instanceClass) return { sql: "", params: [] };
+    return {
+      sql: ` AND json_extract(${alias}.metadata, '$.class') = ?`,
+      params: [this.instanceClass]
+    };
   }
   async initialize() {
     const { default: BetterSqlite3 } = await import("better-sqlite3");
@@ -18186,30 +18200,38 @@ var SQLiteBackend = class {
     return { ...doc, id, indexedAt: new Date(now) };
   }
   async getDocument(id) {
-    const row = this.db.prepare("SELECT * FROM documents WHERE id = ?").get(id);
+    const wall = this.classWall("documents");
+    const row = this.db.prepare("SELECT * FROM documents WHERE id = ?" + wall.sql).get(id, ...wall.params);
     if (!row) return null;
     return this.rowToDocument(row);
   }
   async getDocumentByFilename(filename) {
-    const row = this.db.prepare("SELECT * FROM documents WHERE filename = ?").get(filename);
+    const wall = this.classWall("documents");
+    const row = this.db.prepare("SELECT * FROM documents WHERE filename = ?" + wall.sql).get(filename, ...wall.params);
     if (!row) return null;
     return this.rowToDocument(row);
   }
   async getDocumentByFilepath(filepath) {
-    const row = this.db.prepare("SELECT * FROM documents WHERE filepath = ?").get(filepath);
+    const wall = this.classWall("documents");
+    const row = this.db.prepare("SELECT * FROM documents WHERE filepath = ?" + wall.sql).get(filepath, ...wall.params);
     if (!row) return null;
     return this.rowToDocument(row);
   }
   async getDocumentByHash(hash) {
-    const row = this.db.prepare("SELECT * FROM documents WHERE content_hash = ?").get(hash);
+    const wall = this.classWall("documents");
+    const row = this.db.prepare("SELECT * FROM documents WHERE content_hash = ?" + wall.sql).get(hash, ...wall.params);
     if (!row) return null;
     return this.rowToDocument(row);
   }
   async listDocuments(source) {
-    const rows = source ? this.db.prepare("SELECT * FROM documents WHERE source = ?").all(source) : this.db.prepare("SELECT * FROM documents").all();
+    const wall = this.classWall("documents");
+    const rows = source ? this.db.prepare("SELECT * FROM documents WHERE source = ?" + wall.sql).all(source, ...wall.params) : this.db.prepare("SELECT * FROM documents WHERE 1=1" + wall.sql).all(...wall.params);
     return rows.map(this.rowToDocument);
   }
   async deleteDocument(id) {
+    if (this.instanceClass && !await this.getDocument(id)) {
+      return;
+    }
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM chunks_fts WHERE document_id = ?").run(id);
       const chunks = this.db.prepare("SELECT id FROM chunks WHERE document_id = ?").all(id);
@@ -18256,46 +18278,58 @@ var SQLiteBackend = class {
     transaction();
   }
   async getChunks(documentId) {
+    const wall = this.classWall("d");
     const rows = this.db.prepare(`
-      SELECT * FROM chunks WHERE document_id = ? ORDER BY chunk_index
-    `).all(documentId);
+      SELECT chunks.* FROM chunks
+      JOIN documents d ON d.id = chunks.document_id
+      WHERE document_id = ?${wall.sql} ORDER BY chunk_index
+    `).all(documentId, ...wall.params);
     return rows.map(this.rowToChunk);
   }
   async getChunk(chunkId) {
-    const row = this.db.prepare("SELECT * FROM chunks WHERE id = ?").get(chunkId);
+    const wall = this.classWall("d");
+    const row = this.db.prepare(
+      "SELECT chunks.* FROM chunks JOIN documents d ON d.id = chunks.document_id WHERE chunks.id = ?" + wall.sql
+    ).get(chunkId, ...wall.params);
     if (!row) return null;
     return this.rowToChunk(row);
   }
   async getChunkByIndex(documentId, index) {
+    const wall = this.classWall("d");
     const row = this.db.prepare(`
-      SELECT * FROM chunks WHERE document_id = ? AND chunk_index = ?
-    `).get(documentId, index);
+      SELECT chunks.* FROM chunks
+      JOIN documents d ON d.id = chunks.document_id
+      WHERE document_id = ? AND chunk_index = ?${wall.sql}
+    `).get(documentId, index, ...wall.params);
     if (!row) return null;
     return this.rowToChunk(row);
   }
   async getAdjacentChunks(documentId, index, window) {
+    const wall = this.classWall("d");
     const rows = this.db.prepare(`
-      SELECT * FROM chunks
+      SELECT chunks.* FROM chunks
+      JOIN documents d ON d.id = chunks.document_id
       WHERE document_id = ?
-      AND chunk_index >= ? AND chunk_index <= ?
+      AND chunk_index >= ? AND chunk_index <= ?${wall.sql}
       ORDER BY chunk_index
-    `).all(documentId, index - window, index + window);
+    `).all(documentId, index - window, index + window, ...wall.params);
     return rows.map(this.rowToChunk);
   }
   async searchFTS(query, limit, source) {
+    const wall = this.classWall("d");
     const sql = `
       SELECT f.document_id, f.chunk_index, f.content, d.filename,
              c.id as chunk_id, bm25(chunks_fts) as score
       FROM chunks_fts f
       JOIN documents d ON f.document_id = d.id
       JOIN chunks c ON f.document_id = c.document_id AND f.chunk_index = c.chunk_index
-      WHERE chunks_fts MATCH ?${source ? " AND d.source = ?" : ""}
+      WHERE chunks_fts MATCH ?${source ? " AND d.source = ?" : ""}${wall.sql}
       ORDER BY score
       LIMIT ?
     `;
     const sanitized = sanitizeFtsQuery(query);
     if (!sanitized) return [];
-    const params = source ? [sanitized, source, limit] : [sanitized, limit];
+    const params = source ? [sanitized, source, ...wall.params, limit] : [sanitized, ...wall.params, limit];
     const rows = this.db.prepare(sql).all(...params);
     return rows.map((r, idx) => ({
       documentId: r.document_id,
@@ -18308,15 +18342,16 @@ var SQLiteBackend = class {
     }));
   }
   async searchVector(embedding, limit, threshold = 0.7, source) {
-    const fetchLimit = source ? limit * 3 : limit;
+    const wall = this.classWall("d");
+    const fetchLimit = source || this.instanceClass ? limit * 3 : limit;
     const rows = this.db.prepare(`
       SELECT v.id, v.distance, c.document_id, c.chunk_index, c.content, d.filename, d.source
       FROM chunks_vec v
       JOIN chunks c ON v.id = c.id
       JOIN documents d ON c.document_id = d.id
-      WHERE v.embedding MATCH ? AND k = ?
+      WHERE v.embedding MATCH ? AND k = ?${wall.sql}
       ORDER BY v.distance
-    `).all(new Float32Array(embedding), fetchLimit);
+    `).all(new Float32Array(embedding), fetchLimit, ...wall.params);
     return rows.filter((r) => 1 - r.distance >= threshold).filter((r) => !source || r.source === source).map((r, idx) => ({
       documentId: r.document_id,
       chunkId: r.id,
@@ -18360,6 +18395,20 @@ var SQLiteBackend = class {
       expansionWindowSize(level)
     );
     return assembleExpandedChunk(chunk, neighbors, level);
+  }
+  /**
+   * How many rows this instance is refusing to serve — the audit answer
+   * ("is anything here outside my class?") and the operator's re-index
+   * signal. A count, never a census: names would disclose what the wall
+   * exists to hide. Zero when no class is declared.
+   */
+  async outOfClassCount() {
+    if (!this.instanceClass) return 0;
+    const row = this.db.prepare(
+      `SELECT (SELECT COUNT(*) FROM documents) - (SELECT COUNT(*) FROM
+         documents WHERE json_extract(metadata, '$.class') = ?) AS n`
+    ).get(this.instanceClass);
+    return row.n;
   }
   async close() {
     this.db.close();
@@ -18891,10 +18940,11 @@ function chunkTextWithMetadata(text, options = {}) {
 
 // src/indexer/pipeline.ts
 var IndexPipeline = class {
-  constructor(storage, embeddings, events) {
+  constructor(storage, embeddings, events, provenance) {
     this.storage = storage;
     this.embeddings = embeddings;
     this.events = events;
+    this.provenance = provenance;
   }
   async indexFile(filepath, options) {
     const content = await readFile(filepath, "utf-8");
@@ -18932,7 +18982,8 @@ var IndexPipeline = class {
       filename: meta.filename,
       filepath: meta.filepath,
       contentHash: meta.hash,
-      indexedAt: /* @__PURE__ */ new Date()
+      indexedAt: /* @__PURE__ */ new Date(),
+      metadata: this.provenance && Object.keys(this.provenance).length ? { ...this.provenance } : void 0
     });
     const chunks = chunkTextWithMetadata(content, options.chunkOptions);
     const embeddings = await this.embeddings.generateBatch(
@@ -26852,6 +26903,34 @@ function enforceLocality(env = process.env) {
   return locality;
 }
 
+// src/classes.ts
+var CLASS_ID = /^[a-z][a-z0-9_]{0,63}$/;
+function declaredClass(env = process.env) {
+  const raw = env.DOC_MEMORY_CLASS;
+  if (raw === void 0 || raw === "") return void 0;
+  if (!CLASS_ID.test(raw)) {
+    throw new Error(
+      `DOC_MEMORY_CLASS must be a visibility-class id \u2014 lowercase letter first, then lowercase letters, digits or underscores, at most 64 (the grammar class ids share with mage-memory); got '${raw}'`
+    );
+  }
+  return raw;
+}
+function provenanceFromEnv(env = process.env) {
+  const out = {};
+  const cls = declaredClass(env);
+  if (cls) out.class = cls;
+  if (env.DOC_MEMORY_PRINCIPAL_ID) out.ownerPrincipalId = env.DOC_MEMORY_PRINCIPAL_ID;
+  if (env.DOC_MEMORY_DEVICE) out.device = env.DOC_MEMORY_DEVICE;
+  return out;
+}
+function assertClassEnforceable(storageType, cls) {
+  if (!cls) return;
+  if (storageType === "sqlite") return;
+  throw new Error(
+    `DOC_MEMORY_CLASS=${cls} is declared, but class enforcement is implemented for sqlite storage only; the '${storageType}' backend would serve every row regardless of class. Unset the class or use sqlite storage.`
+  );
+}
+
 // src/events/memory.ts
 var MemoryEventBus = class {
   handlers = /* @__PURE__ */ new Map();
@@ -27134,7 +27213,7 @@ ${c.content}`
     await this.server.connect(transport);
   }
 };
-async function createStorage(dimension) {
+async function createStorage(dimension, instanceClass) {
   const storageType = process.env.DOC_MEMORY_STORAGE || "sqlite";
   if (storageType === "postgres" || storageType === "supabase") {
     const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -27152,7 +27231,7 @@ async function createStorage(dimension) {
     });
   }
   const dbPath = process.env.DOC_MEMORY_DB || "~/.doc-memory/index.db";
-  return new SQLiteBackend({ path: expandHome(dbPath), dimension });
+  return new SQLiteBackend({ path: expandHome(dbPath), dimension, instanceClass });
 }
 function createEmbeddings(locality = "remote") {
   const pythonUrl = process.env.PYTHON_SERVICE_URL;
@@ -27177,10 +27256,15 @@ function createEmbeddings(locality = "remote") {
   }
   return local;
 }
-async function startWatchers(storage, embeddings, events) {
+async function startWatchers(storage, embeddings, events, provenance) {
   const watchPaths = process.env.DOC_MEMORY_WATCH;
   if (!watchPaths) return [];
-  const pipeline = new IndexPipeline(storage, embeddings, events);
+  const pipeline = new IndexPipeline(
+    storage,
+    embeddings,
+    events,
+    provenance
+  );
   const watchers = [];
   for (const entry of watchPaths.split(",").map((s) => s.trim()).filter(Boolean)) {
     const [watchPath, glob2] = entry.includes(":") ? entry.split(":", 2) : [entry, "**/*"];
@@ -27202,14 +27286,30 @@ async function startWatchers(storage, embeddings, events) {
 }
 async function main() {
   const locality = enforceLocality();
+  const provenance = provenanceFromEnv();
+  assertClassEnforceable(process.env.DOC_MEMORY_STORAGE || "sqlite", provenance.class);
+  if (provenance.class && !provenance.ownerPrincipalId) {
+    console.error(
+      "[doc-memory] DOC_MEMORY_CLASS is set without DOC_MEMORY_PRINCIPAL_ID: rows indexed now will carry no owner, and an owner cannot be backfilled later. Set the principal the launcher asserts."
+    );
+  }
   const embeddings = createEmbeddings(locality);
-  const storage = await createStorage(embeddings.dimension);
+  const storage = await createStorage(embeddings.dimension, provenance.class);
   if (locality !== "remote") {
     await embeddings.generate("doc-memory locality preflight");
     console.error(`[doc-memory] locality=${locality}: egress checked, model cache verified`);
   }
   const events = new MemoryEventBus();
-  const watchers = await startWatchers(storage, embeddings, events);
+  const watchers = await startWatchers(storage, embeddings, events, provenance);
+  if (provenance.class && "outOfClassCount" in storage) {
+    const refused = await storage.outOfClassCount();
+    if (refused > 0) {
+      console.error(
+        `[doc-memory] class=${provenance.class}: ${refused} document(s) in this database carry another or no class and will not be served; re-index them under this class, or run without a declaration.`
+      );
+    }
+    console.error(`[doc-memory] serving class '${provenance.class}' only`);
+  }
   process.on("SIGTERM", () => {
     watchers.forEach((w) => w.stop());
     process.exit(0);

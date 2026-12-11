@@ -11,9 +11,24 @@ export class SQLiteBackend {
     db;
     dimension;
     path;
+    instanceClass;
     constructor(config) {
         this.dimension = config.dimension || 384;
         this.path = config.path;
+        this.instanceClass = config.instanceClass;
+    }
+    /**
+     * The class wall, as a SQL conjunct over a documents alias. Appended to
+     * EVERY read (chunk reads join documents to get it), so the positive
+     * rule has one spelling. Empty when no class is declared.
+     */
+    classWall(alias) {
+        if (!this.instanceClass)
+            return { sql: '', params: [] };
+        return {
+            sql: ` AND json_extract(${alias}.metadata, '$.class') = ?`,
+            params: [this.instanceClass],
+        };
     }
     async initialize() {
         const { default: BetterSqlite3 } = await import('better-sqlite3');
@@ -71,36 +86,59 @@ export class SQLiteBackend {
         return { ...doc, id, indexedAt: new Date(now) };
     }
     async getDocument(id) {
-        const row = this.db.prepare('SELECT * FROM documents WHERE id = ?').get(id);
+        const wall = this.classWall('documents');
+        const row = this.db
+            .prepare('SELECT * FROM documents WHERE id = ?' + wall.sql)
+            .get(id, ...wall.params);
         if (!row)
             return null;
         return this.rowToDocument(row);
     }
     async getDocumentByFilename(filename) {
-        const row = this.db.prepare('SELECT * FROM documents WHERE filename = ?').get(filename);
+        const wall = this.classWall('documents');
+        const row = this.db
+            .prepare('SELECT * FROM documents WHERE filename = ?' + wall.sql)
+            .get(filename, ...wall.params);
         if (!row)
             return null;
         return this.rowToDocument(row);
     }
     async getDocumentByFilepath(filepath) {
-        const row = this.db.prepare('SELECT * FROM documents WHERE filepath = ?').get(filepath);
+        const wall = this.classWall('documents');
+        const row = this.db
+            .prepare('SELECT * FROM documents WHERE filepath = ?' + wall.sql)
+            .get(filepath, ...wall.params);
         if (!row)
             return null;
         return this.rowToDocument(row);
     }
     async getDocumentByHash(hash) {
-        const row = this.db.prepare('SELECT * FROM documents WHERE content_hash = ?').get(hash);
+        const wall = this.classWall('documents');
+        const row = this.db
+            .prepare('SELECT * FROM documents WHERE content_hash = ?' + wall.sql)
+            .get(hash, ...wall.params);
         if (!row)
             return null;
         return this.rowToDocument(row);
     }
     async listDocuments(source) {
+        const wall = this.classWall('documents');
         const rows = source
-            ? this.db.prepare('SELECT * FROM documents WHERE source = ?').all(source)
-            : this.db.prepare('SELECT * FROM documents').all();
+            ? this.db
+                .prepare('SELECT * FROM documents WHERE source = ?' + wall.sql)
+                .all(source, ...wall.params)
+            : this.db
+                .prepare('SELECT * FROM documents WHERE 1=1' + wall.sql)
+                .all(...wall.params);
         return rows.map(this.rowToDocument);
     }
     async deleteDocument(id) {
+        if (this.instanceClass && !(await this.getDocument(id))) {
+            // getDocument already applies the wall: outside the class (or
+            // absent — indistinguishable on purpose) there is nothing this
+            // instance may destroy.
+            return;
+        }
         this.db.transaction(() => {
             this.db.prepare('DELETE FROM chunks_fts WHERE document_id = ?').run(id);
             const chunks = this.db.prepare('SELECT id FROM chunks WHERE document_id = ?').all(id);
@@ -137,49 +175,61 @@ export class SQLiteBackend {
         transaction();
     }
     async getChunks(documentId) {
+        const wall = this.classWall('d');
         const rows = this.db.prepare(`
-      SELECT * FROM chunks WHERE document_id = ? ORDER BY chunk_index
-    `).all(documentId);
+      SELECT chunks.* FROM chunks
+      JOIN documents d ON d.id = chunks.document_id
+      WHERE document_id = ?${wall.sql} ORDER BY chunk_index
+    `).all(documentId, ...wall.params);
         return rows.map(this.rowToChunk);
     }
     async getChunk(chunkId) {
-        const row = this.db.prepare('SELECT * FROM chunks WHERE id = ?').get(chunkId);
+        const wall = this.classWall('d');
+        const row = this.db.prepare('SELECT chunks.* FROM chunks JOIN documents d ON d.id = chunks.document_id WHERE chunks.id = ?' + wall.sql).get(chunkId, ...wall.params);
         if (!row)
             return null;
         return this.rowToChunk(row);
     }
     async getChunkByIndex(documentId, index) {
+        const wall = this.classWall('d');
         const row = this.db.prepare(`
-      SELECT * FROM chunks WHERE document_id = ? AND chunk_index = ?
-    `).get(documentId, index);
+      SELECT chunks.* FROM chunks
+      JOIN documents d ON d.id = chunks.document_id
+      WHERE document_id = ? AND chunk_index = ?${wall.sql}
+    `).get(documentId, index, ...wall.params);
         if (!row)
             return null;
         return this.rowToChunk(row);
     }
     async getAdjacentChunks(documentId, index, window) {
+        const wall = this.classWall('d');
         const rows = this.db.prepare(`
-      SELECT * FROM chunks
+      SELECT chunks.* FROM chunks
+      JOIN documents d ON d.id = chunks.document_id
       WHERE document_id = ?
-      AND chunk_index >= ? AND chunk_index <= ?
+      AND chunk_index >= ? AND chunk_index <= ?${wall.sql}
       ORDER BY chunk_index
-    `).all(documentId, index - window, index + window);
+    `).all(documentId, index - window, index + window, ...wall.params);
         return rows.map(this.rowToChunk);
     }
     async searchFTS(query, limit, source) {
+        const wall = this.classWall('d');
         const sql = `
       SELECT f.document_id, f.chunk_index, f.content, d.filename,
              c.id as chunk_id, bm25(chunks_fts) as score
       FROM chunks_fts f
       JOIN documents d ON f.document_id = d.id
       JOIN chunks c ON f.document_id = c.document_id AND f.chunk_index = c.chunk_index
-      WHERE chunks_fts MATCH ?${source ? ' AND d.source = ?' : ''}
+      WHERE chunks_fts MATCH ?${source ? ' AND d.source = ?' : ''}${wall.sql}
       ORDER BY score
       LIMIT ?
     `;
         const sanitized = sanitizeFtsQuery(query);
         if (!sanitized)
             return []; // no usable tokens
-        const params = source ? [sanitized, source, limit] : [sanitized, limit];
+        const params = source
+            ? [sanitized, source, ...wall.params, limit]
+            : [sanitized, ...wall.params, limit];
         const rows = this.db.prepare(sql).all(...params);
         return rows.map((r, idx) => ({
             documentId: r.document_id,
@@ -192,16 +242,18 @@ export class SQLiteBackend {
         }));
     }
     async searchVector(embedding, limit, threshold = 0.7, source) {
-        // Fetch extra results when filtering by source since some will be discarded
-        const fetchLimit = source ? limit * 3 : limit;
+        // Fetch extra results when filtering by source or class, since the
+        // kNN runs before either conjunct discards rows.
+        const wall = this.classWall('d');
+        const fetchLimit = source || this.instanceClass ? limit * 3 : limit;
         const rows = this.db.prepare(`
       SELECT v.id, v.distance, c.document_id, c.chunk_index, c.content, d.filename, d.source
       FROM chunks_vec v
       JOIN chunks c ON v.id = c.id
       JOIN documents d ON c.document_id = d.id
-      WHERE v.embedding MATCH ? AND k = ?
+      WHERE v.embedding MATCH ? AND k = ?${wall.sql}
       ORDER BY v.distance
-    `).all(new Float32Array(embedding), fetchLimit);
+    `).all(new Float32Array(embedding), fetchLimit, ...wall.params);
         return rows
             .filter(r => (1 - r.distance) >= threshold)
             .filter(r => !source || r.source === source)
@@ -247,6 +299,21 @@ export class SQLiteBackend {
         }
         const neighbors = await this.getAdjacentChunks(chunk.documentId, chunk.chunkIndex, expansionWindowSize(level));
         return assembleExpandedChunk(chunk, neighbors, level);
+    }
+    /**
+     * How many rows this instance is refusing to serve — the audit answer
+     * ("is anything here outside my class?") and the operator's re-index
+     * signal. A count, never a census: names would disclose what the wall
+     * exists to hide. Zero when no class is declared.
+     */
+    async outOfClassCount() {
+        if (!this.instanceClass)
+            return 0;
+        const row = this.db
+            .prepare(`SELECT (SELECT COUNT(*) FROM documents) - (SELECT COUNT(*) FROM
+         documents WHERE json_extract(metadata, '$.class') = ?) AS n`)
+            .get(this.instanceClass);
+        return row.n;
     }
     async close() {
         this.db.close();
