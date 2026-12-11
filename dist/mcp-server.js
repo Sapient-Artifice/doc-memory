@@ -18944,13 +18944,22 @@ function chunkTextWithMetadata(text, options = {}) {
 
 // src/indexer/pipeline.ts
 var IndexPipeline = class {
-  constructor(storage, embeddings, events, provenance) {
+  constructor(storage, embeddings, events, provenance, integrationReason2) {
     this.storage = storage;
     this.embeddings = embeddings;
     this.events = events;
     this.provenance = provenance;
+    this.integrationReason = integrationReason2;
+  }
+  refuseChatSourceIfIntegrated(source) {
+    if (source === "chat" && this.integrationReason) {
+      throw new Error(
+        `chat-source indexing is off for integrated deployments (this instance declares ${this.integrationReason}): a transcript is a second copy of everything the chat read, at whatever class. It returns when transcripts can be indexed at the strictest class they touched.`
+      );
+    }
   }
   async indexFile(filepath, options) {
+    this.refuseChatSourceIfIntegrated(options.source);
     const content = await readFile(filepath, "utf-8");
     const hash = createHash("sha256").update(content).digest("hex");
     const existing = await this.storage.getDocumentByFilepath(filepath);
@@ -19001,6 +19010,7 @@ var IndexPipeline = class {
     }
   }
   async indexText(text, filename, options) {
+    this.refuseChatSourceIfIntegrated(options.source);
     const hash = createHash("sha256").update(text).digest("hex");
     const existing = await this.storage.getDocumentByFilename(filename);
     if (existing && existing.contentHash === hash) {
@@ -26999,6 +27009,29 @@ function provenanceFromEnv(env = process.env) {
   if (env.DOC_MEMORY_DEVICE) out.device = env.DOC_MEMORY_DEVICE;
   return out;
 }
+function integrationReason(env = process.env) {
+  const cls = declaredClass(env);
+  if (cls) return `DOC_MEMORY_CLASS=${cls}`;
+  const locality = declaredLocality(env);
+  if (locality !== "remote") return `DOC_MEMORY_LOCALITY=${locality}`;
+  return null;
+}
+function transcriptWatchViolations(env = process.env) {
+  const reason = integrationReason(env);
+  if (!reason) return [];
+  const watch2 = env.DOC_MEMORY_WATCH;
+  if (!watch2) return [];
+  const violations = [];
+  for (const entry of watch2.split(",").map((s) => s.trim()).filter(Boolean)) {
+    const path2 = entry.includes(":") ? entry.split(":", 1)[0] : entry;
+    if (path2.includes(".claude/projects")) {
+      violations.push(
+        `DOC_MEMORY_WATCH entry '${entry}' points into the chat-transcript store (.claude/projects), but this instance declares ${reason}: a transcript is a second copy of everything the chat read, at whatever class, and indexing it here would flatten that boundary. The chat use case returns when transcripts can be indexed at the strictest class they touched; until then run it on an undeclared instance or drop the entry.`
+      );
+    }
+  }
+  return violations;
+}
 function assertClassEnforceable(storageType, cls) {
   if (!cls) return;
   if (storageType === "sqlite") return;
@@ -27340,14 +27373,15 @@ function createEmbeddings(locality = "remote") {
   }
   return local;
 }
-async function startWatchers(storage, embeddings, events, provenance) {
+async function startWatchers(storage, embeddings, events, provenance, integrated) {
   const watchPaths = process.env.DOC_MEMORY_WATCH;
   if (!watchPaths) return [];
   const pipeline = new IndexPipeline(
     storage,
     embeddings,
     events,
-    provenance
+    provenance,
+    integrated ?? void 0
   );
   const watchers = [];
   for (const entry of watchPaths.split(",").map((s) => s.trim()).filter(Boolean)) {
@@ -27372,6 +27406,14 @@ async function main() {
   const locality = enforceLocality();
   const provenance = provenanceFromEnv();
   assertClassEnforceable(process.env.DOC_MEMORY_STORAGE || "sqlite", provenance.class);
+  const integrated = integrationReason();
+  const chatViolations = transcriptWatchViolations();
+  if (chatViolations.length > 0) {
+    throw new Error(
+      `doc-memory refuses to start:
+  - ${chatViolations.join("\n  - ")}`
+    );
+  }
   if (provenance.class && !provenance.ownerPrincipalId) {
     console.error(
       "[doc-memory] DOC_MEMORY_CLASS is set without DOC_MEMORY_PRINCIPAL_ID: rows indexed now will carry no owner, and an owner cannot be backfilled later. Set the principal the launcher asserts."
@@ -27385,7 +27427,7 @@ async function main() {
   }
   const events = new MemoryEventBus();
   await storage.initialize();
-  const watchers = await startWatchers(storage, embeddings, events, provenance);
+  const watchers = await startWatchers(storage, embeddings, events, provenance, integrated);
   if (provenance.class && "outOfClassCount" in storage) {
     const refused = await storage.outOfClassCount();
     if (refused > 0) {

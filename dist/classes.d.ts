@@ -26,6 +26,26 @@ export declare function provenanceFromEnv(env?: EnvLike): Provenance;
  * combination, worse than either alone. Refuse until that backend grows
  * the same wall.
  */
+/**
+ * Why this deployment counts as INTEGRATED (P5): it declared a class or a
+ * constrained locality, i.e. it made a promise about who content is for or
+ * how far it travels. Null for the undeclared standalone tool, which keeps
+ * every documented use case exactly as it was.
+ */
+export declare function integrationReason(env?: EnvLike): string | null;
+/**
+ * P5, decided as option (a) (mage-memory PR #31 §9 Q4): the chat use case
+ * is OFF for integrated deployments. A transcript is a second copy of
+ * everything the chat read, at whatever class — indexing it flattens every
+ * boundary this instance declares. Option (c), indexing a transcript at
+ * the strictest class it touched, is the end state once the host can say
+ * which classes a chat touched; until then the honest move is refusal.
+ *
+ * The documented use case watches the transcript STORE (`.claude/projects`),
+ * so the startup check names that store — not a glob guessing game. The
+ * `source: 'chat'` API door is gated separately in the pipeline.
+ */
+export declare function transcriptWatchViolations(env?: EnvLike): string[];
 export declare function assertClassEnforceable(storageType: string, cls: string | undefined): void;
 export {};
 //# sourceMappingURL=classes.d.ts.map
