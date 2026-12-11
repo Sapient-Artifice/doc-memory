@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import type { StorageBackend } from './storage/interface.js';
 import type { EmbeddingProvider } from './embeddings/interface.js';
+import type { Retriever } from './retriever.js';
+import type { RetrievalScope } from './types.js';
 export declare const SearchSchema: z.ZodObject<{
     query: z.ZodString;
     limit: z.ZodDefault<z.ZodOptional<z.ZodNumber>>;
@@ -53,7 +55,9 @@ export declare class DocMemoryServer {
     private server;
     private storage;
     private embeddings;
-    constructor(storage: StorageBackend, embeddings: EmbeddingProvider);
+    private retriever;
+    private instanceScope?;
+    constructor(storage: StorageBackend, embeddings: EmbeddingProvider, retriever?: Retriever, instanceScope?: RetrievalScope);
     private setupHandlers;
     private handleSearch;
     private handleRead;

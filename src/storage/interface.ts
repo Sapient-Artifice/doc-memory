@@ -1,4 +1,4 @@
-import type { Document, Chunk, SearchResult, HybridSearchOptions, ExpandedChunk, ExpansionLevel } from '../types.js';
+import type { Document, Chunk, SearchResult, HybridSearchOptions, ExpandedChunk, ExpansionLevel, RetrievalScope } from '../types.js';
 
 export interface StorageBackend {
   // Documents
@@ -18,8 +18,8 @@ export interface StorageBackend {
   getAdjacentChunks(documentId: string, index: number, window: number): Promise<Chunk[]>;
 
   // Search
-  searchFTS(query: string, limit: number, source?: string): Promise<SearchResult[]>;
-  searchVector(embedding: number[], limit: number, threshold?: number, source?: string): Promise<SearchResult[]>;
+  searchFTS(query: string, limit: number, source?: string, scope?: RetrievalScope): Promise<SearchResult[]>;
+  searchVector(embedding: number[], limit: number, threshold?: number, source?: string, scope?: RetrievalScope): Promise<SearchResult[]>;
   hybridSearch(query: string, embedding: number[], options?: HybridSearchOptions): Promise<SearchResult[]>;
 
   // Context expansion

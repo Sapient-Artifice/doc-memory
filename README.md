@@ -359,6 +359,15 @@ unfiltered under a declaration that reads as a promise.
 Locality and class are orthogonal: locality says where bytes may go, class
 says who a row is for. A typical constrained seat sets both.
 
+The MCP tools route through the injected `Retriever` (P3): the server's
+search carries the instance's `{class, principal}` scope on every request,
+the default retriever forwards the scope instead of dropping it, and
+storage enforces `scope.class` with the same positive rule — so an
+enforcing retriever covers MCP clients and library callers alike. A
+request scope and a declared instance class both apply; disagreement
+intersects to nothing, never the wider of the two. Extra scope keys remain
+opaque to core, as the plugin contract always promised.
+
 ### Watch path format
 
 `DOC_MEMORY_WATCH` accepts comma-separated entries. Each entry is `path:glob` or just `path` (defaults to `**/*`):
