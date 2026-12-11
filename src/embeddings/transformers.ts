@@ -7,6 +7,14 @@ export interface TransformersConfig {
   dimension?: number;
   /** Max characters to process per text (truncated). Default: 2000 */
   maxChars?: number;
+  /**
+   * When false, the model must already be in the local cache: a runtime
+   * download from the Hub is remote egress by another name, so a device-
+   * or lan-locality instance sets this and fails loudly on a cold cache
+   * instead of silently fetching. Default (undefined) keeps the library's
+   * behaviour.
+   */
+  allowRemoteModels?: boolean;
 }
 
 // Known model dimensions
@@ -20,6 +28,7 @@ const MODEL_DIMENSIONS: Record<string, number> = {
 export class TransformersJsEmbeddings implements EmbeddingProvider {
   private modelId: string;
   private maxChars: number;
+  private allowRemoteModels?: boolean;
   private pipeline: any | null = null;
   readonly dimension: number;
 
@@ -31,11 +40,15 @@ export class TransformersJsEmbeddings implements EmbeddingProvider {
     }
     this.dimension = config.dimension || knownDim || 384;
     this.maxChars = config.maxChars || 2000;
+    this.allowRemoteModels = config.allowRemoteModels;
   }
 
   private async getPipeline() {
     if (!this.pipeline) {
-      const { pipeline } = await import('@huggingface/transformers');
+      const { pipeline, env } = await import('@huggingface/transformers');
+      if (this.allowRemoteModels === false) {
+        env.allowRemoteModels = false;
+      }
       this.pipeline = await pipeline('feature-extraction', this.modelId);
     }
     return this.pipeline;

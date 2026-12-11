@@ -8,6 +8,7 @@ const MODEL_DIMENSIONS = {
 export class TransformersJsEmbeddings {
     modelId;
     maxChars;
+    allowRemoteModels;
     pipeline = null;
     dimension;
     constructor(config = {}) {
@@ -18,10 +19,14 @@ export class TransformersJsEmbeddings {
         }
         this.dimension = config.dimension || knownDim || 384;
         this.maxChars = config.maxChars || 2000;
+        this.allowRemoteModels = config.allowRemoteModels;
     }
     async getPipeline() {
         if (!this.pipeline) {
-            const { pipeline } = await import('@huggingface/transformers');
+            const { pipeline, env } = await import('@huggingface/transformers');
+            if (this.allowRemoteModels === false) {
+                env.allowRemoteModels = false;
+            }
             this.pipeline = await pipeline('feature-extraction', this.modelId);
         }
         return this.pipeline;

@@ -305,6 +305,31 @@ uvicorn embed-server:app --port 8000
 | `SUPABASE_URL` | — | Supabase project URL (postgres mode) |
 | `SUPABASE_SERVICE_ROLE_KEY` | — | Supabase service role key (postgres mode) |
 | `DOC_MEMORY_PROJECT_ID` | — | Scope searches to a project (postgres mode, optional) |
+| `DOC_MEMORY_LOCALITY` | `remote` | Egress declaration: `device`, `lan`, or `remote` (see below) |
+
+### Locality: declaring how far content may travel
+
+`DOC_MEMORY_LOCALITY` declares the instance's egress posture — `device`
+(this machine only) < `lan` (this machine and its local network) <
+`remote` (anywhere). Unset means `remote`: an undeclared instance makes no
+locality promise, and nothing is restricted.
+
+Declaring `device` or `lan` makes the promise **enforced at startup**: the
+server refuses to start if any configured destination is farther than the
+declaration — a non-loopback (`device`) or non-LAN (`lan`)
+`PYTHON_SERVICE_URL`, or a `postgres`/`supabase` backend whose URL points
+outside the declared boundary (a self-hosted backend on the LAN is fine for
+a `lan` instance; the URL's address class decides, not the vendor name).
+Every violation is listed in one refusal. A constrained instance also pins
+the embedding model to the local cache (`allowRemoteModels = false`) and
+verifies it at startup — a runtime model download is remote egress by
+another name. Pre-fetch the model once while unconstrained, or ship the
+cache with the deployment.
+
+This is a launcher assertion, not endpoint attestation: the instance cannot
+prove the process consuming its responses is local. Hosts that gate servers
+by locality (e.g. MageLab's per-server gate) should register the instance
+with the same value.
 
 ### Watch path format
 
