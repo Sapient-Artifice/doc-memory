@@ -10,7 +10,11 @@ export function formatSearchResults(results) {
             sources.push(`FTS:#${r.sources.fts}`);
         if (r.sources.vector)
             sources.push(`Vec:#${r.sources.vector}`);
-        return `[${i + 1}] ${r.filename} (chunk ${r.chunkIndex}) [${sources.join(", ")}]\n${r.content.slice(0, 300)}...`;
+        // chunk_id is the handle expand and navigate take; the agent doc has
+        // promised it in every result since it was written, and omitting it
+        // forced consumers to re-derive the handle from the index file itself.
+        const handle = r.chunkId ? ` chunk_id: ${r.chunkId}` : "";
+        return `[${i + 1}] ${r.filename} (chunk ${r.chunkIndex})${handle} [${sources.join(", ")}]\n${r.content.slice(0, 300)}...`;
     })
         .join("\n\n");
 }

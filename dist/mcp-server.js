@@ -27072,7 +27072,8 @@ function formatSearchResults(results) {
     const sources = [];
     if (r.sources.fts) sources.push(`FTS:#${r.sources.fts}`);
     if (r.sources.vector) sources.push(`Vec:#${r.sources.vector}`);
-    return `[${i + 1}] ${r.filename} (chunk ${r.chunkIndex}) [${sources.join(", ")}]
+    const handle = r.chunkId ? ` chunk_id: ${r.chunkId}` : "";
+    return `[${i + 1}] ${r.filename} (chunk ${r.chunkIndex})${handle} [${sources.join(", ")}]
 ${r.content.slice(0, 300)}...`;
   }).join("\n\n");
 }

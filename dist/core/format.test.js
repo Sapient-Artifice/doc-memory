@@ -23,6 +23,19 @@ describe("formatSearchResults", () => {
         expect(out).toContain("FTS:#1");
         expect(out).toContain("Vec:#2");
     });
+    it("includes the chunk_id expand and navigate need (the agent doc's promise)", () => {
+        // agents/doc-search.md step 1 says every result includes a chunk_id;
+        // the formatter dropped it, so every consumer re-derived the handle by
+        // reading the index directly — a schema coupling this line removes.
+        const out = formatSearchResults([
+            result({ documentId: "d1", chunkId: "abc-123", sources: { fts: 1 } }),
+        ]);
+        expect(out).toContain("chunk_id: abc-123");
+    });
+    it("omits the chunk_id line cleanly when storage supplied none", () => {
+        const out = formatSearchResults([result({ documentId: "d1", sources: { fts: 1 } })]);
+        expect(out).not.toContain("chunk_id");
+    });
 });
 describe("formatPageRange", () => {
     it("formats a real range", () => {
