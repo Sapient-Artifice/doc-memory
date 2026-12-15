@@ -368,6 +368,24 @@ request scope and a declared instance class both apply; disagreement
 intersects to nothing, never the wider of the two. Extra scope keys remain
 opaque to core, as the plugin contract always promised.
 
+### The integration contract (consumed, keep stable)
+
+Two surfaces of this package are consumed by external gateways (the
+mage-memory document gateway is the first) and are treated as STABLE:
+
+- **The declaration env vars** — `DOC_MEMORY_LOCALITY`, `DOC_MEMORY_CLASS`,
+  `DOC_MEMORY_PRINCIPAL_ID`, `DOC_MEMORY_DEVICE`, plus the pre-existing
+  `DOC_MEMORY_DB` / `DOC_MEMORY_STORAGE` / `DOC_MEMORY_EMBEDDINGS` /
+  `DOC_MEMORY_WATCH` a launcher composes. Renaming or re-interpreting any
+  of these is a breaking change to every registration in the field.
+- **`documents.metadata` carries `class` (plus `ownerPrincipalId`,
+  `device`) as written by P2** — consumers filter on `$.class`. The shape
+  may gain keys; the existing keys' meaning may not move.
+- **Search results name their `chunk_id`**, which `expand` and `navigate`
+  accept — the supported way to go from a hit to its context. Consumers
+  should use it rather than reading the index file directly; the index's
+  internal schema is NOT part of this contract.
+
 ### Chat history and integrated deployments
 
 Indexing chat transcripts is for the **undeclared** standalone tool only.
