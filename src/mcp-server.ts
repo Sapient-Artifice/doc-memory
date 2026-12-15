@@ -20,7 +20,7 @@ import { FileWatcher } from './indexer/watcher.js';
 import type { ExpansionLevel } from './types.js';
 import type { EventBus } from './events/bus.js';
 import { enforceLocality, type Locality } from './locality.js';
-import { provenanceFromEnv, assertClassEnforceable, type Provenance } from './classes.js';
+import { provenanceFromEnv, assertClassEnforceable, integrationReason, transcriptWatchViolations, type Provenance } from './classes.js';
 import { MemoryEventBus } from './events/memory.js';
 import { formatSearchResults, formatPageRange, formatDocumentList, formatErrorMessage } from './core/format.js';
 import { expandHome } from './core/util.js';
@@ -341,12 +341,13 @@ function createEmbeddings(locality: Locality = 'remote'): EmbeddingProvider {
   return local;
 }
 
-async function startWatchers(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus, provenance?: Provenance): Promise<FileWatcher[]> {
+async function startWatchers(storage: StorageBackend, embeddings: EmbeddingProvider, events?: EventBus, provenance?: Provenance, integrated?: string | null): Promise<FileWatcher[]> {
   const watchPaths = process.env.DOC_MEMORY_WATCH;
   if (!watchPaths) return [];
 
   const pipeline = new IndexPipeline(
     storage, embeddings, events, provenance as Record<string, string>,
+    integrated ?? undefined,
   );
   const watchers: FileWatcher[] = [];
 
@@ -384,6 +385,13 @@ async function main() {
   // reads as a promise is worse than either alone.
   const provenance = provenanceFromEnv();
   assertClassEnforceable(process.env.DOC_MEMORY_STORAGE || 'sqlite', provenance.class);
+  const integrated = integrationReason();
+  const chatViolations = transcriptWatchViolations();
+  if (chatViolations.length > 0) {
+    throw new Error(
+      `doc-memory refuses to start:\n  - ${chatViolations.join('\n  - ')}`,
+    );
+  }
   if (provenance.class && !provenance.ownerPrincipalId) {
     console.error(
       '[doc-memory] DOC_MEMORY_CLASS is set without DOC_MEMORY_PRINCIPAL_ID: ' +
@@ -404,7 +412,7 @@ async function main() {
   // Initialize BEFORE the class report and the watchers: both touch the
   // database, and run()'s own initialize is now an idempotent re-entry.
   await storage.initialize();
-  const watchers = await startWatchers(storage, embeddings, events, provenance);
+  const watchers = await startWatchers(storage, embeddings, events, provenance, integrated);
   if (provenance.class && 'outOfClassCount' in storage) {
     const refused = await (storage as any).outOfClassCount();
     if (refused > 0) {

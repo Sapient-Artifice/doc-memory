@@ -368,6 +368,18 @@ request scope and a declared instance class both apply; disagreement
 intersects to nothing, never the wider of the two. Extra scope keys remain
 opaque to core, as the plugin contract always promised.
 
+### Chat history and integrated deployments
+
+Indexing chat transcripts is for the **undeclared** standalone tool only.
+An instance that declares a class or a constrained locality refuses it,
+both ways in: a `DOC_MEMORY_WATCH` entry pointing into the transcript
+store (`.claude/projects`) refuses at startup, and `source: 'chat'`
+indexing refuses at the call. A transcript is a second copy of everything
+the chat read, at whatever class — indexing it under a declaration
+flattens the very boundary the declaration makes. The use case returns
+when transcripts can be indexed at the strictest class they touched,
+which needs the host to say which classes a chat touched.
+
 ### Deletions reach the index
 
 A watched file that is deleted leaves the index: the watcher handles

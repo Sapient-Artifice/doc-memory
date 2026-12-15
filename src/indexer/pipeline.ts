@@ -22,12 +22,30 @@ export class IndexPipeline {
     // the INSTANCE's, and a row written without owner and origin loses
     // them for good.
     private provenance?: Record<string, string>,
+    // Non-null when the deployment is integrated (P5): the declaration
+    // that makes chat-source indexing refused here, named so the refusal
+    // can say why. The startup watch check covers the documented
+    // transcript-store pattern; this covers every API path.
+    private integrationReason?: string,
   ) {}
+
+  private refuseChatSourceIfIntegrated(source: string): void {
+    if (source === 'chat' && this.integrationReason) {
+      throw new Error(
+        `chat-source indexing is off for integrated deployments (this ` +
+          `instance declares ${this.integrationReason}): a transcript is a ` +
+          `second copy of everything the chat read, at whatever class. It ` +
+          `returns when transcripts can be indexed at the strictest class ` +
+          `they touched.`,
+      );
+    }
+  }
 
   async indexFile(
     filepath: string,
     options: IndexOptions,
   ): Promise<string | null> {
+    this.refuseChatSourceIfIntegrated(options.source);
     const content = await readFile(filepath, 'utf-8');
     const hash = createHash('sha256').update(content).digest('hex');
 
@@ -99,6 +117,7 @@ export class IndexPipeline {
     filename: string,
     options: IndexOptions,
   ): Promise<string | null> {
+    this.refuseChatSourceIfIntegrated(options.source);
     const hash = createHash('sha256').update(text).digest('hex');
 
     // Same scoping as indexFile, keyed on the filename a pathless text has.
